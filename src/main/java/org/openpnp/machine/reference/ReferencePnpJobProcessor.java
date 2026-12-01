@@ -149,6 +149,15 @@ public class ReferencePnpJobProcessor extends AbstractPnpJobProcessor {
     @Attribute(required = false)
     boolean preRotateAllNozzles = true;
 
+    /**
+     * When a feeder advances the next part in the background, do not pick from it
+     * twice in one cycle if another nozzle can pick from a different feeder.
+     * A pick whose feeder is still advancing is also postponed when this cycle
+     * still has a part on a free feeder. Other feeder types are left unchanged.
+     */
+    @Attribute(required = false)
+    boolean separateBackgroundFeederPicks = true;
+
     @Element(required = false)
     public PnpJobPlanner planner = new SimplePnpJobPlanner();
 
@@ -638,6 +647,9 @@ public class ReferencePnpJobProcessor extends AbstractPnpJobProcessor {
             // Perform a stable sort using rank. This pulls the lowest rank placements to the front of the
             // list without affecting job processor ordering within ranks.
             plannedJobPlacements.sort(Comparator.comparing(JobPlacement::getRank));
+            if (planner instanceof SimplePnpJobPlanner) {
+                ((SimplePnpJobPlanner) planner).setSeparateBackgroundFeederPicks(separateBackgroundFeederPicks);
+            }
             List<PlannedPlacement> plannedPlacements = planner.plan(head, plannedJobPlacements, jobPlacementsAndNozzleTips.getNozzleTips());
             long duration = System.currentTimeMillis() - t;
             Logger.debug("Planner complete in {}ms: {} open, {}", duration, numberOfOpenPendingJobPlacements, plannedPlacements);
@@ -1240,6 +1252,12 @@ public class ReferencePnpJobProcessor extends AbstractPnpJobProcessor {
             
             // sort plannedPlacements for picking with alignment as next/end location using TSM
             List<PlannedPlacement> optimizedPlannedPlacements = optimizePlacements(pickLocator, alignLocator);
+            // The travelling-salesman order can put two picks from one background feeder
+            // next to each other. Split them again when another feeder is in this cycle.
+            if (separateBackgroundFeederPicks && planner instanceof SimplePnpJobPlanner) {
+                optimizedPlannedPlacements = ((SimplePnpJobPlanner) planner)
+                        .separateConsecutiveBackgroundFeederPicks(optimizedPlannedPlacements);
+            }
             
             return new PrerotateAllNozzlesForPick(optimizedPlannedPlacements);
         }
@@ -1295,6 +1313,72 @@ public class ReferencePnpJobProcessor extends AbstractPnpJobProcessor {
     }
 
     /**
+     * If the next pick's feeder is still advancing in the background and this cycle
+     * has another unpicked part on a free feeder, pick that one first.
+     *
+     * @return true when the planned order was changed
+     */
+    static boolean deferPickFromBusyFeeder(List<PlannedPlacement> plannedPlacements,
+            Set<PlannedPlacement> completed) {
+        List<PlannedPlacement> pending = new ArrayList<>();
+        for (PlannedPlacement plannedPlacement : plannedPlacements) {
+            if (plannedPlacement.jobPlacement.getStatus() == Status.Processing
+                    && !completed.contains(plannedPlacement)) {
+                pending.add(plannedPlacement);
+            }
+        }
+        if (pending.size() < 2) {
+            return false;
+        }
+        PlannedPlacement busyPlacement = pending.get(0);
+        Feeder busyFeeder = feederChosenForPick(busyPlacement);
+        if (busyFeeder == null || !busyFeeder.isFeedInProgress()) {
+            return false;
+        }
+        for (int index = 1; index < pending.size(); index++) {
+            PlannedPlacement alternative = pending.get(index);
+            Feeder alternativeFeeder = feederChosenForPick(alternative);
+            if (alternativeFeeder == null || alternativeFeeder == busyFeeder
+                    || alternativeFeeder.isFeedInProgress()) {
+                continue;
+            }
+            int busyIndex = plannedPlacements.indexOf(busyPlacement);
+            int alternativeIndex = plannedPlacements.indexOf(alternative);
+            plannedPlacements.remove(alternativeIndex);
+            plannedPlacements.add(busyIndex, alternative);
+            Logger.info("Pick order changed because feeder {} on nozzle {} is still feeding. "
+                    + "Picking feeder {} on nozzle {} first.",
+                    busyFeeder.getId(), busyPlacement.nozzle.getName(),
+                    alternativeFeeder.getId(), alternative.nozzle.getName());
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * The feeder the pick step will use: the planned feeder when it is still valid,
+     * otherwise the enabled feeder for the part.
+     */
+    static Feeder feederChosenForPick(PlannedPlacement plannedPlacement) {
+        JobPlacement jobPlacement = plannedPlacement.jobPlacement;
+        Feeder plannedFeeder = jobPlacement.getPlannedFeeder();
+        Part part = jobPlacement.getPlacement() == null ? null : jobPlacement.getPlacement().getPart();
+        Machine machine = null;
+        if (plannedPlacement.nozzle != null && plannedPlacement.nozzle.getHead() != null) {
+            machine = plannedPlacement.nozzle.getHead().getMachine();
+        }
+        if (machine != null && part != null) {
+            try {
+                return AbstractPnpJobProcessor.findFeeder(machine, part, plannedFeeder, null);
+            }
+            catch (Exception e) {
+                Logger.trace("Pick feeder lookup failed for {}: {}", part.getId(), e.getMessage());
+            }
+        }
+        return plannedFeeder;
+    }
+
+    /**
      * Pick step - pick parts using all nozzles
      */
     protected class Pick extends PlannedPlacementStep {
@@ -1302,6 +1386,14 @@ public class ReferencePnpJobProcessor extends AbstractPnpJobProcessor {
         
         public Pick(List<PlannedPlacement> plannedPlacements) {
             super(plannedPlacements);
+        }
+
+        @Override
+        public Step step() throws JobProcessorException {
+            if (separateBackgroundFeederPicks) {
+                deferPickFromBusyFeeder(plannedPlacements, completed);
+            }
+            return super.step();
         }
         
         @Override
@@ -1402,6 +1494,13 @@ public class ReferencePnpJobProcessor extends AbstractPnpJobProcessor {
                     lastException = jpe;
                     discard(nozzle);
                     continue;
+                }
+
+                try {
+                    feeder.afterPick(nozzle);
+                }
+                catch (Exception e) {
+                    throw new JobProcessorException(feeder, nozzle, e);
                 }
                 
                 /**
@@ -2230,6 +2329,14 @@ public class ReferencePnpJobProcessor extends AbstractPnpJobProcessor {
         this.preRotateAllNozzles = preRotateAllNozzles;
     }
 
+    public boolean isSeparateBackgroundFeederPicks() {
+        return separateBackgroundFeederPicks;
+    }
+
+    public void setSeparateBackgroundFeederPicks(boolean separateBackgroundFeederPicks) {
+        this.separateBackgroundFeederPicks = separateBackgroundFeederPicks;
+    }
+
     /**
      * This class groups a step for step for multi-nozzle optimization
      */
@@ -2513,7 +2620,7 @@ public class ReferencePnpJobProcessor extends AbstractPnpJobProcessor {
     
     protected abstract class PlannedPlacementStep implements Step {
         protected List<PlannedPlacement> plannedPlacements;
-        private Set<PlannedPlacement> completed = new HashSet<>();
+        protected Set<PlannedPlacement> completed = new HashSet<>();
         
         protected PlannedPlacementStep(List<PlannedPlacement> plannedPlacements) {
             this.plannedPlacements = plannedPlacements;
@@ -2748,6 +2855,16 @@ public class ReferencePnpJobProcessor extends AbstractPnpJobProcessor {
         protected Strategy strategy = Strategy.Minimize;
 
         private boolean restart;
+
+        /**
+         * Copied from the job processor before each plan. When false, nozzle assignment
+         * and pick order stay exactly as they were before background-feeder spacing.
+         */
+        private boolean separateBackgroundFeederPicks = true;
+
+        private Head planningHead;
+
+        private final Map<Part, Feeder> resolvedFeeders = new HashMap<>();
         
         @Override
         public Strategy getStrategy() {
@@ -2762,6 +2879,14 @@ public class ReferencePnpJobProcessor extends AbstractPnpJobProcessor {
         @Override
         public void restart() {
             this.restart = true;
+        }
+
+        public boolean isSeparateBackgroundFeederPicks() {
+            return separateBackgroundFeederPicks;
+        }
+
+        public void setSeparateBackgroundFeederPicks(boolean separateBackgroundFeederPicks) {
+            this.separateBackgroundFeederPicks = separateBackgroundFeederPicks;
         }
 
         class PlannerState {
@@ -2798,6 +2923,19 @@ public class ReferencePnpJobProcessor extends AbstractPnpJobProcessor {
         
         @Override
         public List<PlannedPlacement> plan(Head head, List<JobPlacement> jobPlacements, List<NozzleTip> nozzleTips) {
+            planningHead = head;
+            resolvedFeeders.clear();
+            try {
+                return planPlacements(head, jobPlacements, nozzleTips);
+            }
+            finally {
+                planningHead = null;
+                resolvedFeeders.clear();
+            }
+        }
+
+        private List<PlannedPlacement> planPlacements(Head head, List<JobPlacement> jobPlacements,
+                List<NozzleTip> nozzleTips) {
             if (nozzleTips == null || nozzleTips.isEmpty()) {
                 nozzleTips = head.getMachine().getNozzleTips();
             }
@@ -2869,7 +3007,11 @@ public class ReferencePnpJobProcessor extends AbstractPnpJobProcessor {
              * prefer it that way and it does no harm
              */
             Logger.debug("Planner planned {}",plannerState.plannedPlacements);
-            return sort(plannerState.plannedPlacements);
+            List<PlannedPlacement> sorted = sort(plannerState.plannedPlacements);
+            if (separateBackgroundFeederPicks) {
+                separateConsecutiveBackgroundFeederPicks(sorted);
+            }
+            return sorted;
         }
         
         /**
@@ -2901,6 +3043,21 @@ public class ReferencePnpJobProcessor extends AbstractPnpJobProcessor {
             // if there are no compatible job placements, leave now
             if (compatibleJobPlacements.isEmpty()) {
                 return null;
+            }
+
+            // A feeder that advances the next part after a pick should not be used twice
+            // in this cycle while another compatible part is still waiting on a different feeder.
+            // The skipped placements stay in the job list and are planned on a later cycle.
+            if (separateBackgroundFeederPicks && !plannerState.plannedPlacements.isEmpty()) {
+                List<JobPlacement> otherFeeders = new ArrayList<>();
+                for (JobPlacement candidate : compatibleJobPlacements) {
+                    if (!backgroundFeederAlreadyPlanned(candidate, nozzle, plannerState)) {
+                        otherFeeders.add(candidate);
+                    }
+                }
+                if (!otherFeeders.isEmpty()) {
+                    compatibleJobPlacements = otherFeeders;
+                }
             }
             
             // if strategy is not FullyAsPlanned (no optimization at all) and if other placements
@@ -2935,7 +3092,10 @@ public class ReferencePnpJobProcessor extends AbstractPnpJobProcessor {
                         }
                     }
                 }
-                Logger.debug("Optimised: {} rank {} from {}",bestPlacement,bestPlacement.getRank(),compatibleJobPlacements.size());
+                if (bestPlacement != null) {
+                    Logger.debug("Optimised: {} rank {} from {}", bestPlacement, bestPlacement.getRank(),
+                            compatibleJobPlacements.size());
+                }
             }
             // if bestPlacement is still null, use the first
             if (bestPlacement == null) {
@@ -2980,6 +3140,132 @@ public class ReferencePnpJobProcessor extends AbstractPnpJobProcessor {
                 }
             }
             return null;
+        }
+
+        /**
+         * True when this placement's feeder will background-feed after a pick and that
+         * feeder was already given to another nozzle in this cycle.
+         */
+        private boolean backgroundFeederAlreadyPlanned(JobPlacement candidate, Nozzle nozzle,
+                PlannerState plannerState) {
+            Feeder feeder = feederFor(candidate, nozzle);
+            if (feeder == null || !feeder.feedsNextPartInBackground()) {
+                return false;
+            }
+            for (PlannedPlacement plannedPlacement : plannerState.plannedPlacements) {
+                if (feederFor(plannedPlacement) == feeder) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private Feeder feederFor(PlannedPlacement plannedPlacement) {
+            if (plannedPlacement == null || plannedPlacement.jobPlacement == null) {
+                return null;
+            }
+            return feederFor(plannedPlacement.jobPlacement, plannedPlacement.nozzle);
+        }
+
+        private Feeder feederFor(JobPlacement jobPlacement, Nozzle nozzle) {
+            if (jobPlacement == null) {
+                return null;
+            }
+            if (jobPlacement.getPlannedFeeder() != null) {
+                return jobPlacement.getPlannedFeeder();
+            }
+            Part part = jobPlacement.getPlacement() == null ? null : jobPlacement.getPlacement().getPart();
+            if (part == null) {
+                return null;
+            }
+            if (resolvedFeeders.containsKey(part)) {
+                return resolvedFeeders.get(part);
+            }
+            Machine machine = null;
+            if (nozzle != null && nozzle.getHead() != null) {
+                machine = nozzle.getHead().getMachine();
+            }
+            if (machine == null && planningHead != null) {
+                machine = planningHead.getMachine();
+            }
+            if (machine == null) {
+                return null;
+            }
+            Feeder feeder = null;
+            try {
+                feeder = AbstractPnpJobProcessor.findFeeder(machine, part, null, null);
+            }
+            catch (Exception e) {
+                Logger.trace("Planner feeder lookup failed for {}: {}", part.getId(), e.getMessage());
+                feeder = null;
+            }
+            resolvedFeeders.put(part, feeder);
+            return feeder;
+        }
+
+        private boolean sameBackgroundFeeder(PlannedPlacement first, PlannedPlacement second) {
+            Feeder firstFeeder = feederFor(first);
+            Feeder secondFeeder = feederFor(second);
+            if (firstFeeder == null || firstFeeder != secondFeeder) {
+                return false;
+            }
+            return firstFeeder.feedsNextPartInBackground();
+        }
+
+        /**
+         * Move a pick from another feeder between two consecutive picks from the same
+         * background feeder, when such a pick is already in this cycle. Two picks alone
+         * cannot be split. Feeders that do not background-feed keep their order.
+         */
+        public List<PlannedPlacement> separateConsecutiveBackgroundFeederPicks(
+                List<PlannedPlacement> plannedPlacements) {
+            if (plannedPlacements == null) {
+                return null;
+            }
+            int index = 0;
+            while (index < plannedPlacements.size() - 1) {
+                PlannedPlacement first = plannedPlacements.get(index);
+                if (!sameBackgroundFeeder(first, plannedPlacements.get(index + 1))) {
+                    index++;
+                    continue;
+                }
+                int separatorIndex = -1;
+                for (int candidate = index + 2; candidate < plannedPlacements.size(); candidate++) {
+                    if (!sameBackgroundFeeder(first, plannedPlacements.get(candidate))) {
+                        separatorIndex = candidate;
+                        break;
+                    }
+                }
+                if (separatorIndex < 0) {
+                    for (int candidate = 0; candidate < index; candidate++) {
+                        if (alreadySplitsThisFeeder(plannedPlacements, candidate, first)) {
+                            continue;
+                        }
+                        if (!sameBackgroundFeeder(first, plannedPlacements.get(candidate))) {
+                            separatorIndex = candidate;
+                            break;
+                        }
+                    }
+                }
+                if (separatorIndex < 0) {
+                    index++;
+                    continue;
+                }
+                PlannedPlacement separator = plannedPlacements.remove(separatorIndex);
+                int insertAt = separatorIndex < index ? index : index + 1;
+                plannedPlacements.add(insertAt, separator);
+                index = insertAt + 1;
+            }
+            return plannedPlacements;
+        }
+
+        private boolean alreadySplitsThisFeeder(List<PlannedPlacement> plannedPlacements,
+                int separatorIndex, PlannedPlacement sameAs) {
+            if (separatorIndex <= 0 || separatorIndex + 1 >= plannedPlacements.size()) {
+                return false;
+            }
+            return sameBackgroundFeeder(plannedPlacements.get(separatorIndex - 1), sameAs)
+                    && sameBackgroundFeeder(plannedPlacements.get(separatorIndex + 1), sameAs);
         }
         
         @Override

@@ -19,11 +19,18 @@
 
 package org.openpnp.gui.tablemodel;
 
+import java.beans.PropertyChangeListener;
 import java.util.ArrayList;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
+
+import javax.swing.SwingUtilities;
 
 import org.openpnp.ConfigurationListener;
 import org.openpnp.Translations;
+import org.openpnp.gui.support.StripTapeFill;
+import org.openpnp.machine.reference.feeder.ReferenceStripFeeder;
 import org.openpnp.model.Configuration;
 import org.openpnp.model.Part;
 import org.openpnp.spi.Feeder;
@@ -31,7 +38,16 @@ import org.openpnp.util.BeanUtils;
 import org.openpnp.machine.reference.ReferenceFeeder;
 
 public class FeedersTableModel extends AbstractObjectTableModel {
+    /**
+     * Last column: remaining tape on a ReferenceStripFeeder. Appended so the editable
+     * columns keep their existing indexes.
+     */
+    public static final int tapeColumnIndex = 7;
+
     final private Configuration configuration;
+
+    private final Map<ReferenceStripFeeder, PropertyChangeListener> tapeListeners =
+            new IdentityHashMap<>();
 
     private String[] columnNames = new String[] {
             Translations.getString("FeedersTableModel.ColumnName.Name"), //$NON-NLS-1$
@@ -40,7 +56,8 @@ public class FeedersTableModel extends AbstractObjectTableModel {
             Translations.getString("FeedersTableModel.ColumnName.Priority"), //$NON-NLS-1$
             Translations.getString("FeedersTableModel.ColumnName.Faults"), //$NON-NLS-1$
             Translations.getString("FeedersTableModel.ColumnName.Enabled"), //$NON-NLS-1$
-            Translations.getString("FeedersTableModel.ColumnName.FeedOptions") //$NON-NLS-1$
+            Translations.getString("FeedersTableModel.ColumnName.FeedOptions"), //$NON-NLS-1$
+            Translations.getString("FeedersTableModel.ColumnName.Tape") //$NON-NLS-1$
     };
 
     private List<Feeder> feeders;
@@ -58,20 +75,55 @@ public class FeedersTableModel extends AbstractObjectTableModel {
     }
 
     public void refresh() {
+        clearTapeListeners();
         feeders = new ArrayList<>(configuration.getMachine().getFeeders());
-        for (Feeder f : feeders) {
-            if ((f instanceof ReferenceFeeder) && ((ReferenceFeeder)f).supportsFeedOptions()) {
-                ((ReferenceFeeder)f).addPropertyChangeListener("feedOptions",  event-> {
-                    fireTableRowsUpdated(0, feeders.size()-1);
+        for (Feeder feeder : feeders) {
+            if ((feeder instanceof ReferenceFeeder) && ((ReferenceFeeder) feeder).supportsFeedOptions()) {
+                ((ReferenceFeeder) feeder).addPropertyChangeListener("feedOptions", event -> {
+                    fireTableRowsUpdated(0, feeders.size() - 1);
                 });
+            }
+            if (feeder instanceof ReferenceStripFeeder) {
+                watchTape((ReferenceStripFeeder) feeder);
             }
         }
         fireTableDataChanged();
     }
 
+    private void watchTape(ReferenceStripFeeder feeder) {
+        PropertyChangeListener listener = event -> {
+            if (SwingUtilities.isEventDispatchThread()) {
+                refresh(feeder);
+            }
+            else {
+                SwingUtilities.invokeLater(() -> refresh(feeder));
+            }
+        };
+        feeder.addPropertyChangeListener("feedCount", listener);
+        feeder.addPropertyChangeListener("maxFeedCount", listener);
+        tapeListeners.put(feeder, listener);
+    }
+
+    private void clearTapeListeners() {
+        for (Map.Entry<ReferenceStripFeeder, PropertyChangeListener> entry : tapeListeners.entrySet()) {
+            ReferenceStripFeeder feeder = entry.getKey();
+            PropertyChangeListener listener = entry.getValue();
+            if (feeder.isListener("feedCount", listener)) {
+                feeder.removePropertyChangeListener("feedCount", listener);
+            }
+            if (feeder.isListener("maxFeedCount", listener)) {
+                feeder.removePropertyChangeListener("maxFeedCount", listener);
+            }
+        }
+        tapeListeners.clear();
+    }
+
     public void refresh(Feeder f) {
+        if (feeders == null) {
+            return;
+        }
         int row = feeders.indexOf(f);
-        if(row>=0) {
+        if (row >= 0) {
             fireTableRowsUpdated(row, row);
         }
     }
@@ -146,6 +198,9 @@ public class FeedersTableModel extends AbstractObjectTableModel {
         else if (columnIndex == 6) {
             return ReferenceFeeder.FeedOptions.class;
         }
+        else if (columnIndex == tapeColumnIndex) {
+            return StripTapeFill.class;
+        }
         return super.getColumnClass(columnIndex);
     }
 
@@ -181,6 +236,14 @@ public class FeedersTableModel extends AbstractObjectTableModel {
                 } else {
                     return null;
                 }
+            }
+            case tapeColumnIndex: {
+                Feeder feeder = feeders.get(row);
+                if (feeder instanceof ReferenceStripFeeder) {
+                    ReferenceStripFeeder strip = (ReferenceStripFeeder) feeder;
+                    return StripTapeFill.forStrip(strip.getFeedCount(), strip.getMaxFeedCount());
+                }
+                return StripTapeFill.notAStrip();
             }
             default:
                 return null;

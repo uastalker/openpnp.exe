@@ -50,6 +50,7 @@ public class ReferencePnpJobProcessorConfigurationWizard extends AbstractConfigu
     private JCheckBox steppingToNextMotion;
     private JCheckBox optimizeMultipleNozzles;
     private JCheckBox preRotateAllNozzles;
+    private JCheckBox separateBackgroundFeederPicks;
     private JTextField feederFaultLimitTextField;
     private JTextField feederFaultWindowSizeTextField;
 
@@ -67,6 +68,8 @@ public class ReferencePnpJobProcessorConfigurationWizard extends AbstractConfigu
                 FormSpecs.RELATED_GAP_COLSPEC,
                 FormSpecs.DEFAULT_COLSPEC,},
                 new RowSpec[] {
+                        FormSpecs.RELATED_GAP_ROWSPEC,
+                        FormSpecs.DEFAULT_ROWSPEC,
                         FormSpecs.RELATED_GAP_ROWSPEC,
                         FormSpecs.DEFAULT_ROWSPEC,
                         FormSpecs.RELATED_GAP_ROWSPEC,
@@ -155,6 +158,15 @@ public class ReferencePnpJobProcessorConfigurationWizard extends AbstractConfigu
         feederFaultWindowSizeTextField = new JTextField();
         panelGeneral.add(feederFaultWindowSizeTextField, "4, 18");
         feederFaultWindowSizeTextField.setColumns(10);
+
+        JLabel lblSeparateBackgroundFeederPicks = new JLabel(Translations.getString(
+                "ReferencePnpJobProcessorConfigurationWizard.lblSeparateBackgroundFeederPicks.text")); //$NON-NLS-1$
+        lblSeparateBackgroundFeederPicks.setToolTipText(Translations.getString(
+                "ReferencePnpJobProcessorConfigurationWizard.lblSeparateBackgroundFeederPicks.toolTipText")); //$NON-NLS-1$
+        panelGeneral.add(lblSeparateBackgroundFeederPicks, "2, 20, right, default");
+
+        separateBackgroundFeederPicks = new JCheckBox();
+        panelGeneral.add(separateBackgroundFeederPicks, "4, 20");
     }
 
     @Override
@@ -168,6 +180,7 @@ public class ReferencePnpJobProcessorConfigurationWizard extends AbstractConfigu
         addWrappedBinding(jobProcessor, "steppingToNextMotion", steppingToNextMotion, "selected");
         addWrappedBinding(jobProcessor, "optimizeMultipleNozzles", optimizeMultipleNozzles, "selected");
         addWrappedBinding(jobProcessor, "preRotateAllNozzles", preRotateAllNozzles, "selected");
+        addWrappedBinding(jobProcessor, "separateBackgroundFeederPicks", separateBackgroundFeederPicks, "selected");
         addWrappedBinding(jobProcessor, "feederFaultLimit", feederFaultLimitTextField, "text", intConverter);
         addWrappedBinding(jobProcessor, "feederFaultWindowSize", feederFaultWindowSizeTextField, "text", intConverter);
 

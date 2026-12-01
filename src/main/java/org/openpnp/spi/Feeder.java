@@ -109,6 +109,36 @@ public interface Feeder extends Identifiable, Named, WizardConfigurable, Propert
 
     public void postPick(Nozzle nozzle) throws Exception;
 
+    /**
+     * Called by the job processor after a part has been successfully picked from this feeder,
+     * including post-pick checks. The default does nothing.
+     *
+     * A feeder may start advancing the next part without blocking the caller. The next
+     * {@link #feed(Nozzle)} on this same feeder must not pick until that advance has finished.
+     *
+     * @param nozzle The nozzle that picked the part.
+     * @throws Exception
+     */
+    default void afterPick(Nozzle nozzle) throws Exception {
+    }
+
+    /**
+     * True while a background advance started by {@link #afterPick(Nozzle)} is still running.
+     * The next pick from this feeder has to wait. Other feeders are not affected.
+     */
+    default boolean isFeedInProgress() {
+        return false;
+    }
+
+    /**
+     * True when a successful pick starts a background advance of the next part.
+     * The job planner can then avoid a second pick from this feeder in the same cycle
+     * when another compatible feeder is available. The default keeps today's order.
+     */
+    default boolean feedsNextPartInBackground() {
+        return false;
+    }
+
     /*
      * If the feeder (currently) supports taking back a part
      */

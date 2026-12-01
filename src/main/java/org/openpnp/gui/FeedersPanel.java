@@ -28,6 +28,7 @@ import java.beans.PropertyChangeListener;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Set;
 import java.util.prefs.Preferences;
 import java.util.regex.PatternSyntaxException;
 import java.util.stream.Collectors;
@@ -37,6 +38,7 @@ import javax.swing.AbstractAction;
 import javax.swing.Action;
 import javax.swing.DefaultCellEditor;
 import javax.swing.JButton;
+import javax.swing.JCheckBox;
 import javax.swing.JComboBox;
 import javax.swing.JLabel;
 import javax.swing.JMenu;
@@ -56,15 +58,22 @@ import javax.swing.event.DocumentEvent;
 import javax.swing.event.DocumentListener;
 import javax.swing.event.ListSelectionEvent;
 import javax.swing.event.ListSelectionListener;
+import javax.swing.table.TableColumn;
 import javax.swing.table.TableRowSorter;
 
 import org.openpnp.Translations;
+import org.openpnp.events.DefinitionStructureChangedEvent;
 import org.openpnp.events.FeederSelectedEvent;
+import org.openpnp.events.JobLoadedEvent;
+import org.openpnp.events.PlacementChangedEvent;
+import org.openpnp.events.PlacementsHolderLocationChangedEvent;
 import org.openpnp.gui.components.AutoSelectTextTable;
 import org.openpnp.gui.components.ClassSelectionDialog;
 import org.openpnp.gui.support.AbstractConfigurationWizard;
 import org.openpnp.gui.support.ActionGroup;
 import org.openpnp.gui.support.CustomBooleanRenderer;
+import org.openpnp.gui.support.StripTapeFill;
+import org.openpnp.gui.support.StripTapeFillRenderer;
 import org.openpnp.gui.support.Helpers;
 import org.openpnp.gui.support.Icons;
 import org.openpnp.gui.support.MessageBoxes;
@@ -74,14 +83,13 @@ import org.openpnp.gui.tablemodel.FeedersTableModel;
 import org.openpnp.machine.reference.vision.AbstractPartAlignment;
 import org.openpnp.machine.reference.vision.ReferenceBottomVision;
 import org.openpnp.machine.reference.ReferenceFeeder;
-import org.openpnp.model.BoardLocation;
 import org.openpnp.model.Configuration;
 import org.openpnp.model.Configuration.TablesLinked;
 import org.openpnp.model.Job;
+import org.openpnp.model.JobPartUsage;
 import org.openpnp.model.Length;
 import org.openpnp.model.Location;
 import org.openpnp.model.Part;
-import org.openpnp.model.Placement;
 import org.openpnp.model.Placement.Type;
 import org.openpnp.spi.Camera;
 import org.openpnp.spi.Feeder;
@@ -109,6 +117,7 @@ public class FeedersPanel extends JPanel implements WizardContainer {
     private FeedersTableModel tableModel;
     private TableRowSorter<FeedersTableModel> tableSorter;
     private JTextField searchTextField;
+    private JCheckBox jobFeedersCheckBox;
 
     private ActionGroup singleSelectActionGroup;
     private ActionGroup multiSelectActionGroup;
@@ -153,6 +162,12 @@ public class FeedersPanel extends JPanel implements WizardContainer {
         JPanel panel_1 = new JPanel();
         panel.add(panel_1, BorderLayout.EAST);
 
+        jobFeedersCheckBox = new JCheckBox(Translations.getString("FeedersPanel.JobFeedersOnly.text")); //$NON-NLS-1$
+        jobFeedersCheckBox.setToolTipText(Translations.getString(
+                "FeedersPanel.JobFeedersOnly.toolTipText")); //$NON-NLS-1$
+        jobFeedersCheckBox.addActionListener(event -> applyFeederFilter());
+        panel_1.add(jobFeedersCheckBox);
+
         JLabel lblSearch = new JLabel(Translations.getString("FeedersPanel.SearchLabel.text")); //$NON-NLS-1$
         panel_1.add(lblSearch);
 
@@ -189,32 +204,7 @@ public class FeedersPanel extends JPanel implements WizardContainer {
 				if (!isSelected) {
 					String partId = (String) tableModel.getValueAt(tableSorter.convertRowIndexToModel(row), 2);
 					Job job = mainFrame.getJobTab().getJob();
-					boolean bFound = false;
-
-					for (BoardLocation boardLocation : job.getBoardLocations()) {
-						// Only check enabled boards
-						if (!boardLocation.isEnabled()) {
-							continue;
-						}
-
-						for (Placement placement : boardLocation.getBoard().getPlacements()) {
-							// Ignore placements that aren't placements
-							if (placement.getType() != Placement.Type.Placement) {
-								continue;
-							}
-							if (!placement.isEnabled()) {
-								continue;
-							}
-
-							if (placement.getPart() != null && placement.getPart().getId().equals(partId)) {
-								bFound = true;
-								break;
-							}
-						}
-						if (bFound) {
-							break;
-						}
-					}
+					boolean bFound = JobPartUsage.usesPart(job, partId);
 					if (!bFound) {
                         c.setEnabled(false);
                     } else {
@@ -226,9 +216,14 @@ public class FeedersPanel extends JPanel implements WizardContainer {
 		});
         table.setDefaultEditor(ReferenceFeeder.FeedOptions.class, new DefaultCellEditor(feedOptionsComboBox));
         table.setDefaultEditor(ReferenceFeeder.Priority.class, new DefaultCellEditor(priorityComboBox));
+        table.setDefaultRenderer(StripTapeFill.class, new StripTapeFillRenderer());
 
         tableSorter = new TableRowSorter<>(tableModel);
         table.getColumnModel().moveColumn(1,  2);
+        int tapeViewColumn = table.convertColumnIndexToView(FeedersTableModel.tapeColumnIndex);
+        TableColumn tapeColumn = table.getColumnModel().getColumn(tapeViewColumn);
+        tapeColumn.setPreferredWidth(120);
+        tapeColumn.setMinWidth(88);
 
         final JSplitPane splitPane = new JSplitPane();
         splitPane.setOrientation(JSplitPane.VERTICAL_SPLIT);
@@ -476,21 +471,65 @@ public class FeedersPanel extends JPanel implements WizardContainer {
     }
 
     private void search() {
-        RowFilter<FeedersTableModel, Object> rf = null;
-        // If current expression doesn't parse, don't update.
-        try {
-            rf = RowFilter.regexFilter("(?i)" + searchTextField.getText().trim());
+        applyFeederFilter();
+    }
+
+    private void applyFeederFilter() {
+        List<RowFilter<FeedersTableModel, Object>> filters = new ArrayList<>();
+        String query = searchTextField.getText().trim();
+        if (!query.isEmpty()) {
+            try {
+                filters.add(RowFilter.regexFilter("(?i)" + query));
+            }
+            catch (PatternSyntaxException e) {
+                Logger.warn(e, "Search failed");
+                return;
+            }
         }
-        catch (PatternSyntaxException e) {
-            Logger.warn(e, "Search failed");
-            return;
+        if (jobFeedersCheckBox.isSelected()) {
+            Set<String> partIds = JobPartUsage.enabledPlacementPartIds(mainFrame.getJobTab().getJob());
+            filters.add(new JobPartRowFilter(partIds));
         }
-        tableSorter.setRowFilter(rf);
+        if (filters.isEmpty()) {
+            tableSorter.setRowFilter(null);
+        }
+        else if (filters.size() == 1) {
+            tableSorter.setRowFilter(filters.get(0));
+        }
+        else {
+            tableSorter.setRowFilter(RowFilter.andFilter(filters));
+        }
+    }
+
+    private void refreshJobFeederFilter() {
+        if (jobFeedersCheckBox.isSelected()) {
+            applyFeederFilter();
+        }
+    }
+
+    @Subscribe
+    public void jobLoaded(JobLoadedEvent event) {
+        SwingUtilities.invokeLater(this::refreshJobFeederFilter);
+    }
+
+    @Subscribe
+    public void placementChanged(PlacementChangedEvent event) {
+        SwingUtilities.invokeLater(this::refreshJobFeederFilter);
+    }
+
+    @Subscribe
+    public void placementsHolderLocationChanged(PlacementsHolderLocationChangedEvent event) {
+        SwingUtilities.invokeLater(this::refreshJobFeederFilter);
+    }
+
+    @Subscribe
+    public void definitionStructureChanged(DefinitionStructureChangedEvent event) {
+        SwingUtilities.invokeLater(this::refreshJobFeederFilter);
     }
 
     @Override
     public void wizardCompleted(Wizard wizard) {
-        // Repaint the table so that any changed fields get updated.
+        applyFeederFilter();
         table.repaint();
     }
 
@@ -718,6 +757,8 @@ public class FeedersPanel extends JPanel implements WizardContainer {
                 throw new JobProcessorException(nozzle, "No part detected.");
             }
         }
+        // Same point as the job processor: the pick succeeded, so the feeder may advance.
+        feeder.afterPick(nozzle);
         // The part is now on the nozzle.
         MovableUtils.fireTargetedUserAction(nozzle);
         if (MainFrame.get().getTabs().getSelectedComponent() == MainFrame.get().getFeedersTab() 
@@ -925,5 +966,23 @@ public class FeedersPanel extends JPanel implements WizardContainer {
 
     public void refresh(Feeder f) {
         tableModel.refresh(f);
+    }
+
+    /**
+     * Keeps a feeder row when its part id is one the current job will place.
+     * Model column 2 is the part id.
+     */
+    private static final class JobPartRowFilter extends RowFilter<FeedersTableModel, Object> {
+        private final Set<String> partIds;
+
+        private JobPartRowFilter(Set<String> partIds) {
+            this.partIds = partIds;
+        }
+
+        @Override
+        public boolean include(Entry<? extends FeedersTableModel, ? extends Object> entry) {
+            Object partId = entry.getValue(2);
+            return partId instanceof String && partIds.contains(partId);
+        }
     }
 }

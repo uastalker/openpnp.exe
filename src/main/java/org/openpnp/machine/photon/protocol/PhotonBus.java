@@ -22,7 +22,7 @@ public class PhotonBus implements PhotonBusInterface{
         return currentPacketId;
     }
 
-    public Optional<Packet> send(Packet commandPacket) throws Exception {
+    public synchronized Optional<Packet> send(Packet commandPacket) throws Exception {
         commandPacket.fromAddress = this.fromAddress;
         commandPacket.packetId = nextPacketId();
 

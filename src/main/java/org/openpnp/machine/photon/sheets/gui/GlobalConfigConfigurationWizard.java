@@ -9,8 +9,10 @@ import org.openpnp.gui.MainFrame;
 import org.openpnp.gui.support.AbstractConfigurationWizard;
 import org.openpnp.gui.support.JBindings;
 import org.openpnp.gui.support.MessageBoxes;
+import org.openpnp.Translations;
 import org.openpnp.machine.photon.PhotonFeeder;
 import org.openpnp.machine.photon.PhotonProperties;
+import org.openpnp.machine.photon.PhotonRailScan;
 import org.openpnp.model.Configuration;
 import org.openpnp.util.UiUtils;
 
@@ -106,6 +108,30 @@ public class GlobalConfigConfigurationWizard extends AbstractConfigurationWizard
             }
         });
         programFeederSlotsPanel.add(btnStartFeedSlotsWizard, "4, 4");
+
+        JPanel fiducialPanel = new JPanel();
+        fiducialPanel.setBorder(new TitledBorder(null,
+                Translations.getString("PhotonRailScan.Panel.title"),
+                TitledBorder.LEADING, TitledBorder.TOP, null, null));
+        contentPanel.add(fiducialPanel);
+        fiducialPanel.setLayout(new FormLayout(new ColumnSpec[]{
+                FormSpecs.RELATED_GAP_COLSPEC,
+                ColumnSpec.decode("4dlu:grow"),
+                FormSpecs.RELATED_GAP_COLSPEC,
+                FormSpecs.DEFAULT_COLSPEC,
+                FormSpecs.RELATED_GAP_COLSPEC,},
+                new RowSpec[]{
+                        FormSpecs.RELATED_GAP_ROWSPEC,
+                        FormSpecs.DEFAULT_ROWSPEC,
+                        FormSpecs.RELATED_GAP_ROWSPEC,
+                        FormSpecs.DEFAULT_ROWSPEC,
+                        FormSpecs.RELATED_GAP_ROWSPEC,}));
+        JLabel fiducialHelp = new JLabel(Translations.getString("PhotonRailScan.Panel.description"));
+        fiducialPanel.add(fiducialHelp, "2, 2, 3, 1");
+        JButton alignButton = new JButton(Translations.getString("PhotonRailScan.Action.Name"));
+        alignButton.setToolTipText(Translations.getString("PhotonRailScan.Action.toolTipText"));
+        alignButton.addActionListener(event -> PhotonRailScan.promptAndScan());
+        fiducialPanel.add(alignButton, "4, 4");
     }
 
     @Override

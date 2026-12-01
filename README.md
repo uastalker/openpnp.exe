@@ -2,6 +2,8 @@
 
 # OpenPnP
 
+> Локальная сборка поверх OpenPnP 2.6 для модифицированного LumenPnP. Что добавлено и где это в интерфейсе — в [FORK.md](FORK.md). Ниже описание официального проекта.
+
 Open Source SMT Pick and Place Hardware and Software
 
 ## Introduction

@@ -322,6 +322,12 @@ public class GcodeDriver extends AbstractReferenceDriver implements Named {
     protected LinkedBlockingQueue<AxesLocation> reportedLocationsQueue = new LinkedBlockingQueue<>();
     protected LinkedBlockingQueue<Line> receivedConfirmationsQueue = new LinkedBlockingQueue<>();
 
+    /**
+     * One controller transaction at a time. Background Photon feeds and head motion both use the
+     * driver; the lock covers a single command exchange, not the feeder motor move.
+     */
+    protected final Object commandLock = new Object();
+
     protected Line errorResponse;
     private boolean motionPending;
 
@@ -1124,6 +1130,11 @@ public class GcodeDriver extends AbstractReferenceDriver implements Named {
 
     @Override
     public String actuatorRead(Actuator actuator, Object parameter) throws Exception {
+        if (!Thread.holdsLock(commandLock)) {
+            synchronized (commandLock) {
+                return actuatorRead(actuator, parameter);
+            }
+        }
         /*
          * The logic here is a little complicated. This is the only driver method that is
          * not fire and forget. In this case, we need to know if the command was serviced or not
@@ -1245,6 +1256,12 @@ public class GcodeDriver extends AbstractReferenceDriver implements Named {
     }
 
     public void sendCommand(String command, long timeout) throws Exception {
+        if (!Thread.holdsLock(commandLock)) {
+            synchronized (commandLock) {
+                sendCommand(command, timeout);
+            }
+            return;
+        }
         // An error may have popped up in the meantime. Check and bail on it, before sending the next command. 
         bailOnError();
         if (command == null) {
@@ -1307,6 +1324,11 @@ public class GcodeDriver extends AbstractReferenceDriver implements Named {
     }
 
     public List<Line> receiveResponses() throws Exception {
+        if (!Thread.holdsLock(commandLock)) {
+            synchronized (commandLock) {
+                return receiveResponses();
+            }
+        }
         bailOnError();
         List<Line> responses = new ArrayList<>();
         // Read any responses that might be queued up.
@@ -1322,6 +1344,11 @@ public class GcodeDriver extends AbstractReferenceDriver implements Named {
     public List<Line> receiveResponses(String regex, long timeout, 
             TimeoutAction timeoutAction)
             throws Exception {
+        if (!Thread.holdsLock(commandLock)) {
+            synchronized (commandLock) {
+                return receiveResponses(regex, timeout, timeoutAction);
+            }
+        }
         if (timeout == -1) {
             timeout = infinityTimeoutMilliseconds;
         }

@@ -302,6 +302,12 @@ public class GcodeAsyncDriver extends GcodeDriver {
      */
     @Override
     public void sendCommand(String command, long timeout) throws Exception {
+        if (!Thread.holdsLock(commandLock)) {
+            synchronized (commandLock) {
+                sendCommand(command, timeout);
+            }
+            return;
+        }
         if (waitedForCommands) {
             // We had a wait for commands and caller had the last chance to receive responses.
             waitedForCommands = false;
@@ -367,7 +373,9 @@ public class GcodeAsyncDriver extends GcodeDriver {
     @Override
     public void waitForCompletion(HeadMountable hm,
                                   CompletionType completionType) throws Exception {
-        waitedForCommands = true;
+        synchronized (commandLock) {
+            waitedForCommands = true;
+        }
         if (!(completionType.isUnconditionalCoordination() 
                 || isMotionPending())) {
             return;

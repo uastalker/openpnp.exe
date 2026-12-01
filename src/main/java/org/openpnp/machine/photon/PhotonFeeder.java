@@ -15,6 +15,8 @@ import org.openpnp.machine.photon.sheets.GlobalConfigPropertySheet;
 import org.openpnp.machine.reference.ReferenceActuator;
 import org.openpnp.machine.reference.ReferenceFeeder;
 import org.openpnp.machine.reference.driver.GcodeDriver;
+import org.openpnp.spi.MotionPlanner.CompletionType;
+import org.openpnp.spi.base.AbstractActuator;
 import org.openpnp.model.Configuration;
 import org.openpnp.model.Location;
 import org.openpnp.model.Solutions;
@@ -23,12 +25,17 @@ import org.openpnp.util.MovableUtils;
 import org.pmw.tinylog.Logger;
 import org.simpleframework.xml.Attribute;
 import org.simpleframework.xml.Element;
+import org.simpleframework.xml.core.Commit;
 
 import javax.swing.*;
 
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -54,6 +61,32 @@ public class PhotonFeeder extends ReferenceFeeder {
     @Attribute(required = false)
     protected boolean moveWhileFeeding = true;
 
+    /**
+     * When enabled, the first part is fed in {@link #prepareForJob(boolean)} and each successful
+     * pick starts the next feed on a background thread. Default off, so existing jobs keep
+     * feeding immediately before the pick.
+     */
+    @Attribute(required = false)
+    protected boolean feedAfterPick = false;
+
+    /**
+     * True when a part is already sitting at the pick pocket. Saved with the feeder so a
+     * restarted OpenPnP does not advance a tape that is already there. Null means this
+     * configuration was written before the flag existed.
+     */
+    @Attribute(required = false)
+    private Boolean nextPartReady;
+
+    private final Object feedMonitor = new Object();
+
+    private Future<?> backgroundFeed;
+
+    private static final ExecutorService backgroundFeedExecutor = Executors.newCachedThreadPool(runnable -> {
+        Thread thread = new Thread(runnable, "PhotonFeeder-background-feed");
+        thread.setDaemon(true);
+        return thread;
+    });
+
     public PhotonFeeder() {
         Configuration.get().addListener(new ConfigurationListener.Adapter() {
             @Override
@@ -65,6 +98,26 @@ public class PhotonFeeder extends ReferenceFeeder {
                 populatePhotonBus();
             }
         });
+    }
+
+    /**
+     * Configurations saved before this flag existed have the tape where the last session
+     * left it. A feeder already set to feed after pick is treated as ready until a feed
+     * or a pick says otherwise.
+     */
+    @Commit
+    private void commitNextPartReady() {
+        if (nextPartReady == null) {
+            nextPartReady = getFeedAfterPick();
+        }
+    }
+
+    private boolean isNextPartReady() {
+        return Boolean.TRUE.equals(nextPartReady);
+    }
+
+    private void setNextPartReady(boolean ready) {
+        nextPartReady = ready;
     }
 
     public static void setBus(PhotonBusInterface bus) {
@@ -130,6 +183,26 @@ public class PhotonFeeder extends ReferenceFeeder {
         this.moveWhileFeeding = moveWhileFeeding;
     }
 
+    public boolean getFeedAfterPick() {
+        return feedAfterPick;
+    }
+
+    public void setFeedAfterPick(boolean feedAfterPick) {
+        this.feedAfterPick = feedAfterPick;
+    }
+
+    @Override
+    public boolean isFeedInProgress() {
+        synchronized (feedMonitor) {
+            return backgroundFeed != null && !backgroundFeed.isDone();
+        }
+    }
+
+    @Override
+    public boolean feedsNextPartInBackground() {
+        return getFeedAfterPick() && getFeedOptions() == FeedOptions.Normal;
+    }
+
     @Override
     public void findIssues(Solutions solutions) {
         super.findIssues(solutions);
@@ -170,6 +243,12 @@ public class PhotonFeeder extends ReferenceFeeder {
                 verifyFeederLocationIsFullyConfigured();
 
                 super.prepareForJob(visit);
+                // prepareForJob(false) runs once per pending placement, and a visited
+                // feeder is also prepared with visit=true. Present the first part only
+                // on the general pass, and only if it is not already waiting.
+                if (!visit && getFeedAfterPick()) {
+                    presentFirstPart();
+                }
                 return;
             }
         }
@@ -294,8 +373,8 @@ public class PhotonFeeder extends ReferenceFeeder {
             for (int j = 0; j <= photonProperties.getFeederCommunicationMaxRetry() || System.nanoTime() <= endTimeNanos; j++) {
                 Thread.sleep(50); // MAGIC: this feels like a good number, there is no particular reason it is this way.
 
-                if (j == 0 && nozzle != null && Configuration.get().getMachine().isHomed() && getMoveWhileFeeding()) {
-                    MovableUtils.moveToLocationAtSafeZ(nozzle, getPickLocation().deriveLengths(null, null, nozzle.getEffectiveSafeZ(), null));
+                if (j == 0) {
+                    moveAbovePickWhileFeeding(nozzle);
                 }
 
                 MoveFeedStatus moveFeedStatus = new MoveFeedStatus(slotAddress);
@@ -325,12 +404,163 @@ public class PhotonFeeder extends ReferenceFeeder {
             break;
         case SkipNext:
             setFeedOptions(FeedOptions.Normal);
+            if (getFeedAfterPick()) {
+                // The skipped feed consumes a presented part. Wait so a pick does not
+                // land in a pocket that this feeder is still advancing, and do not step again.
+                awaitBackgroundFeed(nozzle);
+                synchronized (feedMonitor) {
+                    setNextPartReady(false);
+                }
+            }
             return;
         case Disable:
             return;
         }
 
+        if (getFeedAfterPick()) {
+            awaitBackgroundFeed(nozzle);
+            synchronized (feedMonitor) {
+                if (isNextPartReady()) {
+                    setNextPartReady(false);
+                    return;
+                }
+            }
+        }
+
         feed(nozzle, partPitch);
+    }
+
+    /**
+     * Operator feed from the Photon wizard. Always advances one pitch, except SkipNext and
+     * Disable which keep their usual meaning. With feed-after-pick, the part just advanced
+     * is left ready so the next job pick does not step a second time.
+     */
+    public void manualFeed() throws Exception {
+        if (!getFeedAfterPick() || getFeedOptions() != FeedOptions.Normal) {
+            feed(null);
+            return;
+        }
+        awaitBackgroundFeed(null);
+        synchronized (feedMonitor) {
+            setNextPartReady(false);
+        }
+        feed(null, partPitch);
+        synchronized (feedMonitor) {
+            setNextPartReady(true);
+        }
+    }
+
+    @Override
+    public void afterPick(Nozzle nozzle) throws Exception {
+        if (!getFeedAfterPick() || getFeedOptions() != FeedOptions.Normal) {
+            return;
+        }
+        synchronized (feedMonitor) {
+            if (backgroundFeed != null && !backgroundFeed.isDone()) {
+                return;
+            }
+        }
+        // Continuous motion only queues the safe-Z move from the pick. Marlin runs M485
+        // immediately, so the tape must not start until that rise has physically finished.
+        // The feed then runs in the background, overlapping the head's next XY move.
+        waitUntilNozzleIsAtSafeZ(nozzle);
+        logFeedAfterPick(nozzle);
+        synchronized (feedMonitor) {
+            if (backgroundFeed != null && !backgroundFeed.isDone()) {
+                return;
+            }
+            backgroundFeed = backgroundFeedExecutor.submit(this::feedNextPartInBackground);
+        }
+    }
+
+    private void waitUntilNozzleIsAtSafeZ(Nozzle nozzle) throws Exception {
+        if (nozzle == null || nozzle.getHead() == null || nozzle.getHead().getMachine() == null) {
+            return;
+        }
+        Machine machine = nozzle.getHead().getMachine();
+        if (!machine.isEnabled() || machine.getMotionPlanner() == null) {
+            return;
+        }
+        nozzle.moveToSafeZ();
+        machine.getMotionPlanner().waitForCompletion(null, CompletionType.WaitForStillstand);
+    }
+
+    private void logFeedAfterPick(Nozzle nozzle) {
+        String z = "unknown";
+        if (nozzle != null && nozzle.getLocation() != null && nozzle.getLocation().getLengthZ() != null) {
+            z = nozzle.getLocation().getLengthZ().toString();
+        }
+        Logger.info("Photon feeder {} feed after pick, nozzle Z {}", getId(), z);
+    }
+
+    private void presentFirstPart() throws Exception {
+        awaitBackgroundFeed(null);
+        synchronized (feedMonitor) {
+            if (isNextPartReady()) {
+                return;
+            }
+        }
+        feed(null, partPitch);
+        synchronized (feedMonitor) {
+            setNextPartReady(true);
+        }
+    }
+
+    private void feedNextPartInBackground() {
+        AbstractActuator.setSuppressMachineCoordination(true);
+        try {
+            synchronized (feedMonitor) {
+                setNextPartReady(false);
+            }
+            // No nozzle: the head is placing. moveWhileFeeding stays on the waiting feed() call.
+            feed(null, partPitch);
+            synchronized (feedMonitor) {
+                setNextPartReady(true);
+            }
+        }
+        catch (Exception e) {
+            synchronized (feedMonitor) {
+                setNextPartReady(false);
+            }
+            Logger.error(e, "Photon feeder {} background feed failed", getName());
+        }
+        finally {
+            AbstractActuator.setSuppressMachineCoordination(false);
+        }
+    }
+
+    /**
+     * Block until this feeder's background advance finishes. Does not wait for any other feeder.
+     * If the tape is still moving and move-while-feeding is enabled, the nozzle goes to the
+     * pick location during the wait, same as a synchronous feed.
+     */
+    private void awaitBackgroundFeed(Nozzle nozzle) throws Exception {
+        Future<?> pending;
+        synchronized (feedMonitor) {
+            pending = backgroundFeed;
+        }
+        if (pending == null) {
+            return;
+        }
+        if (!pending.isDone()) {
+            moveAbovePickWhileFeeding(nozzle);
+        }
+        try {
+            pending.get();
+        }
+        catch (ExecutionException e) {
+            // feedNextPartInBackground already logged the failure and cleared nextPartReady.
+        }
+    }
+
+    private void moveAbovePickWhileFeeding(Nozzle nozzle) throws Exception {
+        if (nozzle != null && Configuration.get().getMachine().isHomed() && getMoveWhileFeeding()) {
+            moveToPickWhileFeeding(nozzle);
+        }
+    }
+
+    protected void moveToPickWhileFeeding(Nozzle nozzle) throws Exception {
+        MovableUtils.moveToLocationAtSafeZ(nozzle, getPickLocation().deriveLengths(null, null, nozzle.getEffectiveSafeZ(), null));
     }
 
     public void feedOneMm() throws Exception {

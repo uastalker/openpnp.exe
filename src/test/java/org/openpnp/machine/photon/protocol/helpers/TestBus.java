@@ -29,7 +29,7 @@ public class TestBus implements PhotonBusInterface {
     }
 
     @Override
-    public Optional<Packet> send(Packet commandPacket) throws Exception {
+    public synchronized Optional<Packet> send(Packet commandPacket) throws Exception {
         calls.add(commandPacket.clone());
 
         for (TestBusReply testBusReply : replies) {

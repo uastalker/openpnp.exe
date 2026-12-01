@@ -666,7 +666,9 @@ public class ReferenceStripFeeder extends ReferenceFeeder {
 	}
 
 	public void setMaxFeedCount(int count) {
-		maxFeedCount = count;
+		int oldValue = this.maxFeedCount;
+		this.maxFeedCount = count;
+		firePropertyChange("maxFeedCount", oldValue, count);
 	}
 
     public Length getReferenceHoleToPartLinear() {

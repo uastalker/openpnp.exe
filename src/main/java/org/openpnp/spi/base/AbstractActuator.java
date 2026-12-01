@@ -416,14 +416,33 @@ public abstract class AbstractActuator extends AbstractHeadMountable implements 
     }
 
     /**
+     * When set on a thread, actuator reads and actuations from that thread skip machine
+     * coordination. Background Photon feeds use this so they can talk on the bus while the
+     * head is moving, without being rejected for not being the machine task.
+     */
+    private static final ThreadLocal<Boolean> suppressMachineCoordination = new ThreadLocal<>();
+
+    public static void setSuppressMachineCoordination(boolean suppress) {
+        if (suppress) {
+            suppressMachineCoordination.set(Boolean.TRUE);
+        }
+        else {
+            suppressMachineCoordination.remove();
+        }
+    }
+
+    /**
      * This method is used to executed the actual actuator to machine coordination using
      * the given completion type. It is called by one of the three coordination points
      * that can be configured per actuator.
-     * 
+     *
      * @param completionType
      * @throws Exception
      */
     private void coordinateWithMachine(ActuatorCoordinationEnumType coordinationType) throws Exception {
+        if (Boolean.TRUE.equals(suppressMachineCoordination.get())) {
+            return;
+        }
         if (coordinationType != ActuatorCoordinationEnumType.None) {
             CompletionType completionType;
             switch (coordinationType) {

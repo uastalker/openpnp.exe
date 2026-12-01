@@ -14,17 +14,29 @@ import org.openpnp.machine.photon.protocol.helpers.TestBus.ContinuedVerification
 import org.openpnp.machine.photon.sheets.FeederPropertySheet;
 import org.openpnp.machine.photon.sheets.GlobalConfigPropertySheet;
 import org.openpnp.machine.reference.ReferenceActuator;
+import org.openpnp.machine.reference.ReferenceFeeder;
 import org.openpnp.model.*;
+import org.openpnp.machine.photon.protocol.Packet;
+import org.openpnp.machine.photon.protocol.PhotonBusInterface;
 import org.openpnp.spi.Actuator;
+import org.openpnp.spi.Head;
 import org.openpnp.spi.Machine;
+import org.openpnp.spi.MotionPlanner;
+import org.openpnp.spi.MotionPlanner.CompletionType;
 import org.openpnp.spi.Nozzle;
 import org.openpnp.spi.PropertySheetHolder;
 
 import java.io.File;
+import java.io.StringWriter;
 import java.util.*;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
+
+import org.mockito.InOrder;
 
 public class PhotonFeederTest {
     private final String hardwareId = "00112233445566778899AABB";
@@ -1264,5 +1276,430 @@ public class PhotonFeederTest {
         Location expectedLocation = new Location(LengthUnit.Millimeters, 2, 3, 3, 45);
 
         assertEquals(expectedLocation, actualLocation);
+    }
+
+    @Test
+    public void restartedFeederDoesNotFeedAPartThatWasLeftReady() throws Exception {
+        PhotonFeeder restored = readFeeder(true, null);
+        machine.addFeeder(restored);
+        configureFeeding(restored, hardwareId, feederAddress);
+        GatedBus gate = installGate();
+
+        restored.prepareForJob(false);
+        restored.prepareForJob(false);
+        restored.feed(mockedNozzle);
+        assertEquals(0, gate.forwardCount.get());
+    }
+
+    @Test
+    public void restartedFeederStillFeedsWhenTheSavedPartWasConsumed() throws Exception {
+        PhotonFeeder restored = readFeeder(true, false);
+        machine.addFeeder(restored);
+        configureFeeding(restored, hardwareId, feederAddress);
+        GatedBus gate = installGate();
+
+        restored.prepareForJob(false);
+        assertEquals(1, gate.forwardCount.get());
+        restored.feed(mockedNozzle);
+        assertEquals(1, gate.forwardCount.get());
+    }
+
+    @Test
+    public void presentingAPartIsWrittenIntoTheFeederConfiguration() throws Exception {
+        configureFeeding(feeder, hardwareId, feederAddress);
+        feeder.setPart(new Part("photon-restart"));
+        feeder.setFeedAfterPick(true);
+        feeder.prepareForJob(false);
+
+        StringWriter writer = new StringWriter();
+        Configuration.createSerializer().write(feeder, writer);
+        assertTrue(writer.toString().contains("next-part-ready=\"true\""));
+    }
+
+    private PhotonFeeder readFeeder(boolean feedAfterPick, Boolean nextPartReady) throws Exception {
+        String readyAttribute = nextPartReady == null ? "" : " next-part-ready=\"" + nextPartReady + "\"";
+        String xml = "<photon-feeder id=\"FDRRESTART\" name=\"restart\" enabled=\"true\" part-id=\"photon-restart\" "
+                + "hardware-id=\"" + hardwareId + "\" part-pitch=\"4\" feed-after-pick=\"" + feedAfterPick + "\""
+                + readyAttribute + ">"
+                + "<location units=\"Millimeters\" x=\"0\" y=\"0\" z=\"0\" rotation=\"0\"/>"
+                + "<offset units=\"Millimeters\" x=\"1\" y=\"1\" z=\"0\" rotation=\"0\"/>"
+                + "</photon-feeder>";
+        return Configuration.createSerializer().read(PhotonFeeder.class, xml);
+    }
+
+    @Test
+    public void feedAfterPickOffKeepsFeedingBeforeEachPick() throws Exception {
+        configureFeeding(feeder, hardwareId, feederAddress);
+        assertFalse(feeder.getFeedAfterPick());
+
+        GatedBus gate = installGate();
+        feeder.prepareForJob(false);
+        assertEquals(0, gate.forwardCount.get());
+
+        feeder.afterPick(mockedNozzle);
+        Thread.sleep(150);
+        assertEquals(0, gate.forwardCount.get());
+
+        feeder.feed(mockedNozzle);
+        feeder.feed(mockedNozzle);
+        assertEquals(2, gate.forwardCount.get());
+    }
+
+    @Test
+    public void feedAfterPickPresentsOnePartAtPrepareAndDoesNotStepAgainBeforeTheNextPick() throws Exception {
+        configureFeeding(feeder, hardwareId, feederAddress);
+        feeder.setFeedAfterPick(true);
+        GatedBus gate = installGate();
+
+        // A visited feeder is prepared twice. Only the general pass may advance the tape.
+        feeder.prepareForJob(true);
+        assertEquals(0, gate.forwardCount.get());
+        feeder.prepareForJob(false);
+        feeder.prepareForJob(false);
+        assertEquals(1, gate.forwardCount.get());
+
+        // Part is already in the pocket, so the pick's feed() does not step.
+        feeder.feed(mockedNozzle);
+        assertEquals(1, gate.forwardCount.get());
+
+        feeder.afterPick(mockedNozzle);
+        // The next pick waits out the background feed and must not command another step.
+        feeder.feed(mockedNozzle);
+        assertEquals(2, gate.forwardCount.get());
+    }
+
+    @Test
+    public void feedAfterPickWaitsUntilTheNozzleIsAtSafeZ() throws Exception {
+        configureFeeding(feeder, hardwareId, feederAddress);
+        feeder.setFeedAfterPick(true);
+        GatedBus gate = installGate();
+        feeder.prepareForJob(false);
+        assertEquals(1, gate.forwardCount.get());
+
+        Nozzle nozzle = mock(Nozzle.class);
+        Head head = mock(Head.class);
+        Machine motionMachine = mock(Machine.class);
+        MotionPlanner planner = mock(MotionPlanner.class);
+        when(nozzle.getHead()).thenReturn(head);
+        when(head.getMachine()).thenReturn(motionMachine);
+        when(motionMachine.isEnabled()).thenReturn(true);
+        when(motionMachine.getMotionPlanner()).thenReturn(planner);
+        when(nozzle.getLocation()).thenReturn(new Location(LengthUnit.Millimeters, 1, 2, 14, 0));
+        doAnswer(invocation -> {
+            assertEquals(1, gate.forwardCount.get());
+            return null;
+        }).when(planner).waitForCompletion(null, CompletionType.WaitForStillstand);
+
+        feeder.afterPick(nozzle);
+
+        assertTrue(waitUntil(() -> gate.forwardCount.get() == 2, 3000));
+        InOrder order = inOrder(nozzle, planner);
+        order.verify(nozzle).moveToSafeZ();
+        order.verify(planner).waitForCompletion(null, CompletionType.WaitForStillstand);
+    }
+
+    @Test
+    public void feedAfterPickDoesNotAdvanceWhenTheSafeZWaitFails() throws Exception {
+        configureFeeding(feeder, hardwareId, feederAddress);
+        feeder.setFeedAfterPick(true);
+        GatedBus gate = installGate();
+        feeder.prepareForJob(false);
+        assertEquals(1, gate.forwardCount.get());
+
+        Nozzle nozzle = mock(Nozzle.class);
+        Head head = mock(Head.class);
+        Machine motionMachine = mock(Machine.class);
+        MotionPlanner planner = mock(MotionPlanner.class);
+        when(nozzle.getHead()).thenReturn(head);
+        when(head.getMachine()).thenReturn(motionMachine);
+        when(motionMachine.isEnabled()).thenReturn(true);
+        when(motionMachine.getMotionPlanner()).thenReturn(planner);
+        doThrow(new Exception("still moving")).when(planner)
+                .waitForCompletion(null, CompletionType.WaitForStillstand);
+
+        assertThrows(Exception.class, () -> feeder.afterPick(nozzle));
+        Thread.sleep(200);
+        assertEquals(1, gate.forwardCount.get());
+    }
+
+    @Test
+    public void sameFeederSecondPickWaitsForTheBackgroundFeedAndDoesNotStartAnother() throws Exception {
+        configureFeeding(feeder, hardwareId, feederAddress);
+        feeder.setFeedAfterPick(true);
+        GatedBus gate = installGate();
+        feeder.prepareForJob(false);
+        feeder.feed(mockedNozzle);
+        assertEquals(1, gate.forwardCount.get());
+
+        gate.blockForwards = true;
+        try {
+            feeder.afterPick(mockedNozzle);
+            assertTrue(waitUntil(() -> gate.blockedForwards.get() == 1, 3000));
+
+            Thread secondPick = new Thread(() -> {
+                try {
+                    feeder.feed(mockedNozzle);
+                }
+                catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            });
+            secondPick.start();
+            Thread.sleep(250);
+            assertTrue(secondPick.isAlive());
+            assertEquals(1, gate.blockedForwards.get());
+            assertEquals(2, gate.forwardCount.get());
+
+            gate.release.countDown();
+            secondPick.join(5000);
+            assertFalse(secondPick.isAlive());
+            assertEquals(2, gate.forwardCount.get());
+        }
+        finally {
+            gate.release.countDown();
+        }
+    }
+
+    @Test
+    public void differentPhotonFeedersAdvanceInParallel() throws Exception {
+        PhotonFeeder other = new PhotonFeeder();
+        machine.addFeeder(other);
+        String otherId = "FFEEDDCCBBAA998877665544";
+        int otherAddress = feederAddress + 1;
+        configureFeeding(feeder, hardwareId, feederAddress);
+        configureFeeding(other, otherId, otherAddress);
+        feeder.setFeedAfterPick(true);
+        other.setFeedAfterPick(true);
+
+        GatedBus gate = installGate();
+        feeder.prepareForJob(false);
+        other.prepareForJob(false);
+        assertEquals(2, gate.forwardCount.get());
+
+        gate.blockForwards = true;
+        try {
+            feeder.afterPick(mockedNozzle);
+            other.afterPick(mockedNozzle);
+            assertTrue(waitUntil(() -> gate.blockedForwards.get() == 2, 3000));
+            assertEquals(4, gate.forwardCount.get());
+
+            gate.release.countDown();
+            assertTrue(waitUntil(() -> gate.blockedForwards.get() == 0, 3000));
+        }
+        finally {
+            gate.release.countDown();
+        }
+    }
+
+    @Test
+    public void backgroundFeedFailureClearsTheReadyPartSoTheNextFeedSteps() throws Exception {
+        configureFeeding(feeder, hardwareId, feederAddress);
+        feeder.setFeedAfterPick(true);
+        FailingSecondFeedBus failingBus = new FailingSecondFeedBus(bus, feederAddress);
+        PhotonFeeder.setBus(failingBus);
+
+        feeder.prepareForJob(false);
+        feeder.feed(mockedNozzle);
+        assertEquals(1, failingBus.forwards.get());
+
+        feeder.afterPick(mockedNozzle);
+        feeder.feed(mockedNozzle);
+        assertEquals(3, failingBus.forwards.get());
+    }
+
+    @Test
+    public void isFeedInProgressOnlyWhileTheBackgroundFeedRuns() throws Exception {
+        configureFeeding(feeder, hardwareId, feederAddress);
+        assertFalse(feeder.feedsNextPartInBackground());
+        feeder.setFeedAfterPick(true);
+        assertTrue(feeder.feedsNextPartInBackground());
+        feeder.setFeedOptions(ReferenceFeeder.FeedOptions.SkipNext);
+        assertFalse(feeder.feedsNextPartInBackground());
+        feeder.setFeedOptions(ReferenceFeeder.FeedOptions.Normal);
+
+        GatedBus gate = installGate();
+        feeder.prepareForJob(false);
+        feeder.feed(mockedNozzle);
+        assertFalse(feeder.isFeedInProgress());
+
+        gate.blockForwards = true;
+        try {
+            feeder.afterPick(mockedNozzle);
+            assertTrue(waitUntil(feeder::isFeedInProgress, 3000));
+            gate.release.countDown();
+            assertTrue(waitUntil(() -> !feeder.isFeedInProgress(), 3000));
+        }
+        finally {
+            gate.release.countDown();
+        }
+    }
+
+    @Test
+    public void skipNextDoesNotAdvanceTheTapeWhenFeedAfterPickIsEnabled() throws Exception {
+        configureFeeding(feeder, hardwareId, feederAddress);
+        feeder.setFeedAfterPick(true);
+        GatedBus gate = installGate();
+        feeder.prepareForJob(false);
+        assertEquals(1, gate.forwardCount.get());
+
+        feeder.setFeedOptions(ReferenceFeeder.FeedOptions.SkipNext);
+        feeder.feed(mockedNozzle);
+        assertEquals(ReferenceFeeder.FeedOptions.Normal, feeder.getFeedOptions());
+        assertEquals(1, gate.forwardCount.get());
+    }
+
+    @Test
+    public void moveWhileFeedingStillMovesWhileABackgroundFeedIsInProgress() throws Exception {
+        CountingFeeder countingFeeder = new CountingFeeder();
+        machine.addFeeder(countingFeeder);
+        configureFeeding(countingFeeder, hardwareId, feederAddress);
+        countingFeeder.setMoveWhileFeeding(true);
+        countingFeeder.setFeedAfterPick(true);
+        GatedBus gate = installGate();
+        try {
+            machine.setHomed(true);
+            countingFeeder.prepareForJob(false);
+            assertEquals(0, countingFeeder.moves);
+
+            gate.blockForwards = true;
+            countingFeeder.afterPick(mockedNozzle);
+            assertTrue(waitUntil(() -> gate.blockedForwards.get() == 1, 3000));
+
+            Thread waitingPick = new Thread(() -> {
+                try {
+                    countingFeeder.feed(mockedNozzle);
+                }
+                catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            });
+            waitingPick.start();
+            assertTrue(waitUntil(() -> countingFeeder.moves == 1, 3000));
+            gate.release.countDown();
+            waitingPick.join(5000);
+            assertFalse(waitingPick.isAlive());
+        }
+        finally {
+            machine.setHomed(false);
+            gate.release.countDown();
+        }
+    }
+
+    @Test
+    public void moveWhileFeedingStillMovesOnASynchronousFeedWhenFeedAfterPickIsOff() throws Exception {
+        CountingFeeder countingFeeder = new CountingFeeder();
+        machine.addFeeder(countingFeeder);
+        configureFeeding(countingFeeder, hardwareId, feederAddress);
+        countingFeeder.setMoveWhileFeeding(true);
+        try {
+            machine.setHomed(true);
+            countingFeeder.feed(mockedNozzle);
+            assertEquals(1, countingFeeder.moves);
+        }
+        finally {
+            machine.setHomed(false);
+        }
+    }
+
+    private void configureFeeding(PhotonFeeder target, String id, int address) throws Exception {
+        target.setHardwareId(id);
+        target.setPartPitch(4);
+        target.setOffset(feederOffset);
+        target.setSlotAddress(address);
+        target.setMoveWhileFeeding(false);
+        setSlotLocation(address, baseLocation);
+        bus.when(new InitializeFeeder(address, id))
+                .reply(responses.initializeFeeder.ok(address, id));
+        bus.when(new MoveFeedForward(address, 40))
+                .reply(responses.moveFeedForward.ok(address, 0));
+        bus.when(new MoveFeedStatus(address))
+                .reply(responses.moveFeedStatus.ok(address));
+    }
+
+    private GatedBus installGate() {
+        GatedBus gate = new GatedBus(bus);
+        PhotonFeeder.setBus(gate);
+        return gate;
+    }
+
+    private static boolean waitUntil(java.util.function.BooleanSupplier condition, long timeoutMs) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        while (System.currentTimeMillis() < deadline) {
+            if (condition.getAsBoolean()) {
+                return true;
+            }
+            Thread.sleep(10);
+        }
+        return condition.getAsBoolean();
+    }
+
+    private static final class CountingFeeder extends PhotonFeeder {
+        int moves;
+
+        @Override
+        protected void moveToPickWhileFeeding(Nozzle nozzle) {
+            moves++;
+        }
+    }
+
+    private static final class GatedBus implements PhotonBusInterface {
+        final TestBus delegate;
+        final AtomicInteger forwardCount = new AtomicInteger();
+        final AtomicInteger blockedForwards = new AtomicInteger();
+        volatile boolean blockForwards;
+        final CountDownLatch release = new CountDownLatch(1);
+
+        GatedBus(TestBus delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public Optional<Packet> send(Packet commandPacket) throws Exception {
+            if (isForward(commandPacket)) {
+                forwardCount.incrementAndGet();
+                if (blockForwards) {
+                    blockedForwards.incrementAndGet();
+                    try {
+                        if (!release.await(5, TimeUnit.SECONDS)) {
+                            throw new Exception("timed out waiting to release the feed gate");
+                        }
+                    }
+                    finally {
+                        blockedForwards.decrementAndGet();
+                    }
+                }
+            }
+            return delegate.send(commandPacket);
+        }
+    }
+
+    private final class FailingSecondFeedBus implements PhotonBusInterface {
+        final TestBus delegate;
+        final int address;
+        final AtomicInteger forwards = new AtomicInteger();
+
+        FailingSecondFeedBus(TestBus delegate, int address) {
+            this.delegate = delegate;
+            this.address = address;
+        }
+
+        @Override
+        public Optional<Packet> send(Packet commandPacket) throws Exception {
+            if (isForward(commandPacket)) {
+                forwards.incrementAndGet();
+            }
+            else if (isStatus(commandPacket) && forwards.get() == 2) {
+                return Optional.of(responses.errors.couldNotReach(address));
+            }
+            return delegate.send(commandPacket);
+        }
+    }
+
+    private static boolean isForward(Packet commandPacket) {
+        return commandPacket.payload.length > 0 && commandPacket.payload[0] == MoveFeedForward.COMMAND_ID;
+    }
+
+    private static boolean isStatus(Packet commandPacket) {
+        return commandPacket.payload.length > 0 && commandPacket.payload[0] == MoveFeedStatus.COMMAND_ID;
     }
 }
