@@ -949,6 +949,16 @@ public class FeedersPanel extends JPanel implements WizardContainer {
     };
 
     public void selectFeederInTable(Feeder feeder) {
+        if (feeder == null) {
+            return;
+        }
+        // A search filter can hide the failed feeder. Clear it so the row can be selected.
+        // The job-feeders checkbox still includes every feeder of that part.
+        int modelIndex = tableModel.indexOf(feeder);
+        if (modelIndex >= 0 && tableSorter.convertRowIndexToView(modelIndex) < 0
+                && searchTextField.getText().length() > 0) {
+            searchTextField.setText("");
+        }
         Helpers.selectObjectTableRow(table, feeder);
     }
     public void selectFeederForPart(Part part) {

@@ -48,12 +48,23 @@ public abstract class AbstractPnpJobProcessor extends AbstractJobProcessor
 
         try {
             feeder = FeederUtils.findFeeder(machine,part,preference,datum);
-        } catch (Exception e) {
+        }
+        catch (FeederUtils.FeederProblem problem) {
+            throw new JobProcessorException(problem.getFeeder(), problem);
+        }
+        catch (Exception e) {
             throw new JobProcessorException(null, e);
         }
 
         if(feeder==null) {
-            throw new JobProcessorException(part, "No compatible, enabled feeder found for part " + part.getId());
+            // No enabled feeder. If one still exists for this part, the job
+            // dialog should open that feeder. A missing feeder stays a part error.
+            String message = "No compatible, enabled feeder found for part " + part.getId();
+            Feeder problemFeeder = FeederUtils.feederForPart(machine, part, preference);
+            if (problemFeeder != null) {
+                throw new JobProcessorException(problemFeeder, message);
+            }
+            throw new JobProcessorException(part, message);
         }
 
         return feeder;

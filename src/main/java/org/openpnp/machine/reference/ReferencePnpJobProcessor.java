@@ -1430,7 +1430,18 @@ public class ReferencePnpJobProcessor extends AbstractPnpJobProcessor {
                     }
                 }
 
-                final Feeder feeder = findFeeder(machine,part,jobPlacement.getPlannedFeeder(),null);
+                final Feeder feeder;
+                try {
+                    feeder = findFeeder(machine,part,jobPlacement.getPlannedFeeder(),null);
+                }
+                catch (JobProcessorException findFeederException) {
+                    // feed() disables the feeder, then this retry looks for another one.
+                    // Keep the original feed error so the dialog stays on that feeder.
+                    if (lastException != null) {
+                        throw lastException;
+                    }
+                    throw findFeederException;
+                }
                 
                 /**
                  * Run the placement starting script. An error here will throw. That's the user's
@@ -2183,7 +2194,7 @@ public class ReferencePnpJobProcessor extends AbstractPnpJobProcessor {
     // Subsequent planning steps need a feeder location, and we need to discover any problems now.
     protected List<JobPlacement> getOpenPendingWorkableJobPlacements() throws JobProcessorException {
         Exception firstException = null;
-        Part firstExceptionPart = null;
+        Object firstExceptionSource = null;
         // A cache as an optimisation; only check the feeder location once per part
         HashMap<Part,Location> partPickLocations = new HashMap<Part,Location>();
         List<JobPlacement> workablePlacements = new ArrayList<JobPlacement>();
@@ -2194,8 +2205,9 @@ public class ReferencePnpJobProcessor extends AbstractPnpJobProcessor {
             if(partPickLocations.containsKey(part)) {
                 location = partPickLocations.get(part);
             } else {
+                Feeder feeder = null;
                 try {
-                    final Feeder feeder = findFeeder(machine,part,null,null);
+                    feeder = findFeeder(machine,part,null,null);
                     location = feeder.getPickLocation();
                     if(location == null) {
                         throw new Exception("Feeder pick location must not be null");
@@ -2204,7 +2216,16 @@ public class ReferencePnpJobProcessor extends AbstractPnpJobProcessor {
                 } catch (Exception e) {
                     if (firstException==null) {
                         firstException = e;
-                        firstExceptionPart = part;
+                        firstExceptionSource = feedProblemSource(e, feeder, part);
+                        // findFeeder(preference=null) may point at a spare. This placement's
+                        // feeder is the one the job was using, unless the failure is a
+                        // pick-location error that already names a specific feeder.
+                        Feeder planned = jobPlacement.getPlannedFeeder();
+                        boolean locationFailure = e instanceof JobProcessorException
+                                && ((JobProcessorException) e).getCause() instanceof FeederUtils.FeederProblem;
+                        if (feeder == null && !locationFailure && planned != null && planned.getPart() == part) {
+                            firstExceptionSource = planned;
+                        }
                     }
                     partPickLocations.put(part,null);
                     location = null;
@@ -2217,9 +2238,26 @@ public class ReferencePnpJobProcessor extends AbstractPnpJobProcessor {
         }
         if(workablePlacements.isEmpty() && firstException!=null) {
             // What remains are only unworkable placements, so we have to raise an exception.
-            throw new JobProcessorException(firstExceptionPart,firstException);
+            throw new JobProcessorException(firstExceptionSource,firstException);
         }
         return workablePlacements;
+    }
+
+    /**
+     * Feed and pick-location failures select the feeder when one is known.
+     * A part with no feeder at all stays a part error.
+     */
+    static Object feedProblemSource(Exception error, Feeder feeder, Part part) {
+        if (error instanceof JobProcessorException) {
+            Object source = ((JobProcessorException) error).getSource();
+            if (source instanceof Feeder) {
+                return source;
+            }
+        }
+        if (feeder != null) {
+            return feeder;
+        }
+        return part;
     }
 
     // All the placements that we can consider placing right now.

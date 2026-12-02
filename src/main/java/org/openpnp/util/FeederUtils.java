@@ -42,13 +42,45 @@ public class FeederUtils {
         Feeder closestFeeder = null;
         double closestCost = 0;
         for(Feeder feeder : feeders) {
-            double cost = datum.getLinearDistanceTo(feeder.getPickLocation());
+            Location pickLocation;
+            try {
+                pickLocation = feeder.getPickLocation();
+            }
+            catch (Exception e) {
+                // The job error dialog can select this feeder. A bare location
+                // error would otherwise be reported against the part.
+                throw new FeederProblem(feeder, e);
+            }
+            double cost = datum.getLinearDistanceTo(pickLocation);
             if (closestFeeder==null || cost<closestCost) {
                 closestCost = cost;
                 closestFeeder = feeder;
             }
         }
         return closestFeeder;
+    }
+
+    /**
+     * A feeder that serves this part, including one that is disabled.
+     * The preferred feeder wins when it serves the part. This is the feeder
+     * a feed error should show, after the enabled search has already failed.
+     */
+    public static Feeder feederForPart(Machine machine, Part part, Feeder preference) {
+        if (part == null) {
+            return null;
+        }
+        if (preference != null && preference.getPart() == part) {
+            return preference;
+        }
+        if (machine == null) {
+            return null;
+        }
+        for (Feeder feeder : machine.getFeeders()) {
+            if (feeder.getPart() == part) {
+                return feeder;
+            }
+        }
+        return null;
     }
 
     // Find all enabled feeders for a Part, then filter by priority
@@ -72,6 +104,24 @@ public class FeederUtils {
         }
 
         return filteredFeeders;
+    }
+
+    /**
+     * A pick-location failure that still knows which feeder failed.
+     */
+    public static class FeederProblem extends Exception {
+        private static final long serialVersionUID = 1L;
+
+        private final Feeder feeder;
+
+        public FeederProblem(Feeder feeder, Exception cause) {
+            super(cause.getMessage() != null ? cause.getMessage() : cause.toString(), cause);
+            this.feeder = feeder;
+        }
+
+        public Feeder getFeeder() {
+            return feeder;
+        }
     }
 
 }
